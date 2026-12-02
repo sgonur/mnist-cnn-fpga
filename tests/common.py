@@ -7,14 +7,16 @@ Every test_<module>.py has:
 
 import os
 import random
+import shutil
 from pathlib import Path
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import RisingEdge
+from cocotb.triggers import RisingEdge, Timer
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src"
+WEIGHTS = SRC / "weights"
 SIM_BUILD = ROOT / "sim_build"
 
 CLK_PERIOD_NS = 10
@@ -23,24 +25,40 @@ CLK_PERIOD_NS = 10
 # --------------------------------------------------------------------------
 # Runner (pytest side)
 # --------------------------------------------------------------------------
-def run_cocotb(toplevel, sources, test_module, parameters=None, tag=""):
+def run_cocotb(toplevel, sources, test_module, parameters=None, tag="",
+               waves=True, extra_env=None, mem_overrides=None):
     """Build `sources` with Icarus and run the cocotb tests in `test_module`.
 
     `tag` separates build dirs when the same toplevel is run with different
-    parameters, so waveforms land in sim_build/<toplevel><tag>/<toplevel>.fst.
+    parameters, so waveforms land in sim_build/<toplevel><tag>/dump.fst.
+
+    The simulator runs inside the build dir, and $readmemh resolves file names
+    against it, so every .mem file in src/weights/ is copied there first.
+    `mem_overrides` ({file name: text}) then replaces some of those copies,
+    for this run only; src/weights/ itself is never modified.
     """
     from cocotb_tools.runner import get_runner
 
     parameters = parameters or {}
     build_dir = SIM_BUILD / f"{toplevel}{tag}"
+    build_dir.mkdir(parents=True, exist_ok=True)
+    for mem in WEIGHTS.glob("*.mem"):
+        shutil.copy(mem, build_dir / mem.name)
+    for name, text in (mem_overrides or {}).items():
+        (build_dir / name).write_text(text, newline="")  # keep the text's own line endings
+
+    env = {f"PARAM_{k}": str(v) for k, v in parameters.items()}
+    env.update(extra_env or {})
+
     runner = get_runner(os.environ.get("SIM", "icarus"))
     runner.build(
         sources=[SRC / s for s in sources],
         hdl_toplevel=toplevel,
+        includes=[SRC],
         parameters=parameters,
         build_dir=build_dir,
         timescale=("1ns", "1ps"),
-        waves=True,
+        waves=waves,
         always=True,
     )
     runner.test(
@@ -48,8 +66,8 @@ def run_cocotb(toplevel, sources, test_module, parameters=None, tag=""):
         test_module=test_module,
         build_dir=build_dir,
         test_dir=build_dir,
-        waves=True,
-        extra_env={f"PARAM_{k}": str(v) for k, v in parameters.items()},
+        waves=waves,
+        extra_env=env,
     )
 
 
@@ -96,6 +114,10 @@ async def run_stream(
     Signals are sampled at each rising edge (pre-update values), which is
     exactly what decides whether a handshake happens on that edge.
 
+    `data_in` / `data_out` may each be one signal name or a list of names.
+    With a list, each entry of `inputs` is a tuple (one value per input
+    signal) and each output is a tuple of LogicArrays.
+
     Returns the list of raw output values (LogicArray), one per output
     handshake, so callers can decide how to treat X/Z early outputs.
 
@@ -104,8 +126,18 @@ async def run_stream(
     """
     rng = random.Random(1234)
     clk = dut.clk_i
-    d_in = getattr(dut, data_in)
-    d_out = getattr(dut, data_out)
+    multi_in = not isinstance(data_in, str)
+    multi_out = not isinstance(data_out, str)
+    d_in = [getattr(dut, n) for n in data_in] if multi_in else [getattr(dut, data_in)]
+    d_out = [getattr(dut, n) for n in data_out] if multi_out else [getattr(dut, data_out)]
+
+    def drive(beat):
+        for sig, v in zip(d_in, beat if multi_in else (beat,)):
+            sig.value = v
+
+    def sample():
+        vals = tuple(sig.value for sig in d_out)
+        return vals if multi_out else vals[0]
 
     outputs = []
     idx = 0
@@ -114,7 +146,8 @@ async def run_stream(
 
     dut.valid_i.value = 0
     dut.ready_i.value = 0
-    d_in.value = 0
+    for sig in d_in:
+        sig.value = 0
 
     for _ in range(timeout_cycles):
         await RisingEdge(clk)
@@ -126,14 +159,14 @@ async def run_stream(
         v_o = int(dut.valid_o.value)
         r_i = int(dut.ready_i.value)
         if check_stall_stable and stalled_value is not None and v_o:
-            assert str(d_out.value) == str(stalled_value), (
-                f"data_o changed while stalled: {stalled_value} -> {d_out.value}"
+            assert str(sample()) == str(stalled_value), (
+                f"data_o changed while stalled: {stalled_value} -> {sample()}"
             )
         if v_o and r_i:
-            outputs.append(d_out.value)
+            outputs.append(sample())
             stalled_value = None
         elif v_o and not r_i:
-            stalled_value = d_out.value
+            stalled_value = sample()
         else:
             stalled_value = None
 
@@ -153,7 +186,7 @@ async def run_stream(
                 pass  # hold current beat
             elif rng.random() < p_valid:
                 dut.valid_i.value = 1
-                d_in.value = inputs[idx]
+                drive(inputs[idx])
             else:
                 dut.valid_i.value = 0
         else:
@@ -163,3 +196,19 @@ async def run_stream(
     raise AssertionError(
         f"timeout: sent {idx}/{len(inputs)} inputs, got {len(outputs)}/{n_outputs} outputs"
     )
+
+
+async def uart_send_byte(sig, byte, bit_cycles, clk, stop_bit=1):
+    """Bit-bang one 8N1 UART frame onto `sig`, LSB first.
+
+    `bit_cycles` is the bit time in clock cycles. For the Forencich uart_rx
+    used in this repo that is 8 * prescale. The frame starts on the next
+    rising edge of `clk`; each bit is held with one Timer (much faster than
+    waiting on every clock edge). `stop_bit=0` sends a framing error.
+    """
+    await RisingEdge(clk)
+    bits = [0] + [(byte >> i) & 1 for i in range(8)] + [stop_bit]
+    for b in bits:
+        sig.value = b
+        await Timer(bit_cycles * CLK_PERIOD_NS, unit="ns")
+    sig.value = 1

@@ -1,2 +1,4 @@
 cocotb>=2.0,<3
 pytest>=8
+numpy>=1.26
+pillow>=10

@@ -1,185 +1,108 @@
+"""conv2: Second layer convolution with a 3x3 sliding window over two zero-padded input channels.
 
-import random
+Input is a linewidth_px_p x height_px_p frame with two uint8 channels on
+data1_i/data2_i (in the CNN: pool1's 2x14x14 output zero-padded to 16x16).
+Every accepted pixel shifts the windows; only pixels at row >= 2 and col >= 2
+start a 9-cycle MAC, so each frame gives (W-2) x (H-2) outputs per filter, in
+raster order. Each output is ReLU(sum over both channels of w * window + bias)
+for the three filters on data1_o..data3_o, held with valid_o until ready_i.
+
+Every output is checked against tests/cnn_model.py (conv_relu, PyTorch kernel
+order, biases from conv2_bias_acc.mem) over back-to-back frames: random uint8
+frames, all-255 frames, real pool1 activations from MNIST, and random valid/ready.
+"""
 
 import cocotb
+import numpy as np
 import pytest
 
+import cnn_model as cm
 from common import param, run_cocotb, run_stream, start_clock_and_reset, to_signed
-from cocotb.clock import Clock
-from cocotb.utils import get_sim_time
-from cocotb.triggers import Timer, ClockCycles, RisingEdge, FallingEdge, with_timeout, First
-from cocotb.types import LogicArray, Range
 
-SOURCES = ["conv2.sv", "delaybuffer.sv", "elastic.sv", "ram_1r1w_sync.sv", "ReLU.sv","MAC8_21.sv","ram_2r1w_sync.sv"]
+SOURCES = ["conv2.sv", "delaybuffer.sv", "elastic.sv", "ram_1r1w_sync.sv", "ReLU.sv", "MAC8_21.sv", "ram_2r1w_sync.sv"]
+OUT_BITS = 22
+PRM = cm.Params()
+
+
+def frame_size():
+    w = param("linewidth_px_p", 16)
+    return w, param("height_px_p", w)
+
+
+def random_frames(n, seed):
+    w, h = frame_size()
+    rng = np.random.default_rng(seed)
+    return rng.integers(0, 256, size=(n, 2, h, w))
+
+
+def mnist_frames(idx):
+    """conv2's padded input for MNIST test digits, from the golden model."""
+    imgs = np.load(cm.DATA / "mnist_samples.npz")["images"][idx]
+    return cm.run_batch(imgs, PRM)["l4_pad"]
+
+
+async def stream_case(dut, frames, p_valid=1.0, p_ready=1.0):
+    """frames: int [N, 2, H, W] already padded. Streams all N back to back."""
+    await start_clock_and_reset(dut)
+    n, _, h, w = frames.shape
+    oh, ow = h - 2, w - 2
+    expected = cm.conv_relu(frames, PRM.w2, PRM.b2)                 # N,3,oh,ow
+    expected = expected.transpose(0, 2, 3, 1).reshape(-1, 3)        # raster order
+    pixels = frames.transpose(0, 2, 3, 1).reshape(-1, 2)
+    inputs = [(int(a), int(b)) for a, b in pixels]
+
+    outs = await run_stream(
+        dut, inputs, len(expected), p_valid, p_ready,
+        data_in=["data1_i", "data2_i"],
+        data_out=["data1_o", "data2_o", "data3_o"],
+        timeout_cycles=n * h * w * 40 + 1000,
+    )
+    for i, (got, exp) in enumerate(zip(outs, expected)):
+        f, rest = divmod(i, oh * ow)
+        r, c = divmod(rest, ow)
+        assert all(g.is_resolvable for g in got), f"frame {f} out ({r},{c}) is {got}"
+        got = tuple(to_signed(int(g), OUT_BITS) for g in got)
+        assert got == tuple(int(e) for e in exp), (
+            f"frame {f} out ({r},{c}): got {got}, expected {tuple(exp)}"
+        )
 
 
 @cocotb.test()
-async def test_conv2_readyvalid(dut):
-    """Test conv2 with random input data and check output against expected results."""
-    clk_i = dut.clk_i
-    reset_i = dut.reset_i
-
-    await start_clock_and_reset(dut)
-
-    await FallingEdge(reset_i)
-    await FallingEdge(clk_i)
-    dut.ready_i.value = 1
-
-    # Wait for all ramdelay buffers and windows to be filled with zeros(due to icarus X's)
-    for i in range(40):
-      dut.data1_i.value = 0
-      dut.data2_i.value = 0
-      dut.valid_i.value = 1
-      await RisingEdge(clk_i)
-      dut.valid_i.value = 0
-      await with_timeout(RisingEdge(dut.valid_o), 1000, 'ns')
-      await RisingEdge(clk_i)
-
-    for i in range(14*14):
-        dut.data1_i.value = random.randint(0, 255)
-        dut.data2_i.value = random.randint(0, 255)
-        mac_sum0A = 0
-        mac_sum0B = 0
-        mac_sum1A = 0
-        mac_sum1B = 0
-        mac_sum2A = 0
-        mac_sum2B = 0
-        dut.valid_i.value = 1
-        await RisingEdge(clk_i)
-        dut.valid_i.value = 0
-        await with_timeout(FallingEdge(dut.ready_o),1000,'ns')
-        await RisingEdge(dut.valid_o)
-        await RisingEdge(clk_i)
-        await Timer(1000, unit="ps") #for good measure
-
-        mac_sum0A += int(dut.window1_0.value) * to_signed(0xdb, 8)
-        mac_sum0B += int(dut.window2_0.value) * to_signed(0xf8, 8)
-
-        mac_sum0A += int(dut.window1_1.value) * to_signed(0x29, 8)
-        mac_sum0B += int(dut.window2_1.value) * to_signed(0xe4, 8)
-
-        mac_sum0A += int(dut.window1_2.value) * to_signed(0x51, 8)
-        mac_sum0B += int(dut.window2_2.value) * to_signed(0xe1, 8)
-
-        mac_sum0A += int(dut.window1_3.value) * to_signed(0x0b, 8)
-        mac_sum0B += int(dut.window2_3.value) * to_signed(0xcd, 8)
-
-        mac_sum0A += int(dut.window1_4.value) * to_signed(0x0b, 8)
-        mac_sum0B += int(dut.window2_4.value) * to_signed(0xce, 8)
-
-        mac_sum0A += int(dut.window1_5.value) * to_signed(0x1b, 8)
-        mac_sum0B += int(dut.window2_5.value) * to_signed(0xea, 8)
-
-        mac_sum0A += int(dut.window1_6.value) * to_signed(0x28, 8)
-        mac_sum0B += int(dut.window2_6.value) * to_signed(0xe8, 8)
-
-        mac_sum0A += int(dut.window1_7.value) * to_signed(0x24, 8)
-        mac_sum0B += int(dut.window2_7.value) * to_signed(0xf7, 8)
-
-        mac_sum0A += int(dut.window1_8.value) * to_signed(0x08, 8)
-        mac_sum0B += int(dut.window2_8.value) * to_signed(0xF9, 8)
+async def test_random_full_rate(dut):
+    await stream_case(dut, random_frames(3, seed=1))
 
 
+@cocotb.test()
+async def test_saturated(dut):
+    """All 255 on both channels: the largest accumulator magnitudes."""
+    w, h = frame_size()
+    await stream_case(dut, np.full((2, 2, h, w), 255))
 
 
-        mac_sum1A += int(dut.window1_0.value) * to_signed(0xf2, 8)
-        mac_sum1B += int(dut.window2_0.value) * to_signed(0xca, 8)
-
-        mac_sum1A += int(dut.window1_1.value) * to_signed(0xf3, 8)
-        mac_sum1B += int(dut.window2_1.value) * to_signed(0xf9, 8)
-
-        mac_sum1A += int(dut.window1_2.value) * to_signed(0xff, 8)
-        mac_sum1B += int(dut.window2_2.value) * to_signed(0x2c, 8)
-
-        mac_sum1A += int(dut.window1_3.value) * to_signed(0x19, 8)
-        mac_sum1B += int(dut.window2_3.value) * to_signed(0x07, 8)
-
-        mac_sum1A += int(dut.window1_4.value) * to_signed(0x23, 8)
-        mac_sum1B += int(dut.window2_4.value) * to_signed(0x81, 8)
-
-        mac_sum1A += int(dut.window1_5.value) * to_signed(0xe2, 8)
-        mac_sum1B += int(dut.window2_5.value) * to_signed(0xea, 8)
-
-        mac_sum1A += int(dut.window1_6.value) * to_signed(0xf6, 8)
-        mac_sum1B += int(dut.window2_6.value) * to_signed(0x4c, 8)
-
-        mac_sum1A += int(dut.window1_7.value) * to_signed(0x1d, 8)
-        mac_sum1B += int(dut.window2_7.value) * to_signed(0x22, 8)
-
-        mac_sum1A += int(dut.window1_8.value) * to_signed(0x43, 8)
-        mac_sum1B += int(dut.window2_8.value) * to_signed(0xc8, 8)
+@cocotb.test()
+async def test_backpressure(dut):
+    await stream_case(dut, random_frames(2, seed=2), p_valid=1.0, p_ready=0.3)
 
 
-
-        mac_sum2A += int(dut.window1_0.value) * to_signed(0xae, 8)
-        mac_sum2B += int(dut.window2_0.value) * to_signed(0x4c, 8)
-
-        mac_sum2A += int(dut.window1_1.value) * to_signed(0xd2, 8)
-        mac_sum2B += int(dut.window2_1.value) * to_signed(0x20, 8)
-
-        mac_sum2A += int(dut.window1_2.value) * to_signed(0xd7, 8)
-        mac_sum2B += int(dut.window2_2.value) * to_signed(0x45, 8)
-
-        mac_sum2A += int(dut.window1_3.value) * to_signed(0xf2, 8)
-        mac_sum2B += int(dut.window2_3.value) * to_signed(0xe1, 8)
-
-        mac_sum2A += int(dut.window1_4.value) * to_signed(0xe9, 8)
-        mac_sum2B += int(dut.window2_4.value) * to_signed(0xd8, 8)
-
-        mac_sum2A += int(dut.window1_5.value) * to_signed(0xe9, 8)
-        mac_sum2B += int(dut.window2_5.value) * to_signed(0xc4, 8)
-
-        mac_sum2A += int(dut.window1_6.value) * to_signed(0x1f, 8)
-        mac_sum2B += int(dut.window2_6.value) * to_signed(0x98, 8)
-
-        mac_sum2A += int(dut.window1_7.value) * to_signed(0x2a, 8)
-        mac_sum2B += int(dut.window2_7.value) * to_signed(0x19, 8)
-
-        mac_sum2A += int(dut.window1_8.value) * to_signed(0x29, 8)
-        mac_sum2B += int(dut.window2_8.value) * to_signed(0x0b, 8)
+@cocotb.test()
+async def test_random_handshake(dut):
+    await stream_case(dut, random_frames(3, seed=3), p_valid=0.6, p_ready=0.6)
 
 
-        
-        total_mac0 = mac_sum0A + mac_sum0B
-        total_mac1 = mac_sum1A + mac_sum1B
-        total_mac2 = mac_sum2A + mac_sum2B
-
-        total_mac0 += to_signed(0xfb, 21) #bias
-        total_mac1 += to_signed(0xb5, 21) #bias
-        total_mac2 += to_signed(0x81, 21) #bias
-
-        if(total_mac0 < 0):
-            total_mac0 = 0
-        if(total_mac1 < 0):
-            total_mac1 = 0
-        if(total_mac2 < 0):
-            total_mac2 = 0
-
-        print(f"mac_sum0: {total_mac0}, mac0A: {mac_sum0A}, mac0B: {mac_sum0B}")
-        print(f"mac_sum1: {total_mac1}, mac1A: {mac_sum1A}, mac1B: {mac_sum1B}")
-        print(f"mac_sum2: {total_mac2}, mac2A: {mac_sum2A}, mac2B: {mac_sum2B}")
-        await Timer(1000, unit="ps") #for good measure
-        actual_val0 = to_signed(int(dut.data1_o.value), 21)
-        actual_val1 = to_signed(int(dut.data2_o.value), 21)
-        actual_val2 = to_signed(int(dut.data3_o.value), 21)
-        assert actual_val0 == total_mac0, f"Filter 0 Output mismatch: expected {total_mac0}, got {actual_val0} at time {get_sim_time('ns')} ns"
-        assert actual_val1 == total_mac1, f"Filter 1 Output mismatch: expected {total_mac1}, got {actual_val1} at time {get_sim_time('ns')} ns"
-        assert actual_val2 == total_mac2, f"Filter 2 Output mismatch: expected {total_mac2}, got {actual_val2} at time {get_sim_time('ns')} ns"
-        #assert actual_val2 == mac_sum2, f"Filter 1 Output mismatch: expected {mac_sum2}, got {actual_val2} at time {get_sim_time('ns')} ns"
-        #print(f"Successful pass: mac_sum:{total_mac} i= {i}")
+@cocotb.test()
+async def test_mnist(dut):
+    """Real pool1 activations, only when the DUT is built at the CNN's 16x16 size."""
+    if frame_size() != (16, 16):
+        return
+    await stream_case(dut, mnist_frames([0, 5, 9, 18]), p_valid=0.8, p_ready=0.8)
 
 
-
-    
-
-
-
-@pytest.mark.parametrize("linewidth_px_p", [14])
-def test_conv2(linewidth_px_p):
+@pytest.mark.parametrize("linewidth_px_p,height_px_p", [(16, 16), (6, 5)])
+def test_conv2(linewidth_px_p, height_px_p):
     run_cocotb(
         "conv2",
         SOURCES,
         "test_conv2",
-        {"linewidth_px_p": linewidth_px_p, "width_p": 8},
-        tag=f"_L{linewidth_px_p}"
+        {"linewidth_px_p": linewidth_px_p, "height_px_p": height_px_p, "width_p": 8},
+        tag=f"_L{linewidth_px_p}_H{height_px_p}"
     )

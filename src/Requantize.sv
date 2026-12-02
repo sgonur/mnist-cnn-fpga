@@ -19,7 +19,9 @@ module Requantize
   localparam int PROD_WIDTH = ACCUM_WIDTH + MULT_WIDTH;
   
   wire signed [PROD_WIDTH-1:0] scaled_product;
-  wire signed [ACCUM_WIDTH-1:0] shifted_result;
+  // Kept at full product width so a large accumulator can't wrap negative
+  // before the saturation check.
+  wire signed [PROD_WIDTH-1:0] shifted_result;
   
   // Step 1: Multiply by the fixed-point scaling factor M
   assign scaled_product = data_i * SCALE_M;
