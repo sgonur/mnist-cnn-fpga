@@ -1,8 +1,11 @@
 """maxpool: 2x2 stride-2 max pooling on a raster-order valid/ready stream.
 
 Input is linewidth_px_p x height_px_p pixels per frame, output is
-(W//2) x (H//2) pixels per frame in raster order. Comparisons are signed.
+(W//2) x (H//2) pixels per frame in raster order. Comparisons are signed
+(signed_p = 1) or unsigned (signed_p = 0, the uint8 activations in cnn_core).
 Odd sizes drop the trailing column/row (PyTorch floor behaviour).
+channels_p lanes are pooled side by side, channel c in bits [c*width_p +: width_p];
+each lane must match the model on its own.
 """
 
 import random
@@ -29,23 +32,32 @@ async def stream_case(dut, p_valid, p_ready, frames=3, signed_vals=True, seed=0)
     w = param("linewidth_px_p", 24)
     h = param("height_px_p", w)
     bits = param("width_p", 16)
+    chans = param("channels_p", 1)
+    signed = param("signed_p", 1)
     await start_clock_and_reset(dut)
 
     rng = random.Random(seed)
-    lo = -(1 << (bits - 1)) if signed_vals else 0
-    hi = (1 << (bits - 1)) - 1
+    mask = (1 << bits) - 1
+    if signed:
+        lo = -(1 << (bits - 1)) if signed_vals else 0
+        hi = (1 << (bits - 1)) - 1
+    else:
+        lo, hi = 0, mask  # full unsigned range, so values >= 2^(bits-1) are exercised
     inputs, expected = [], []
     for _ in range(frames):
-        frame = [rng.randint(lo, hi) for _ in range(w * h)]
-        inputs += frame
-        expected += maxpool_model(frame, w, h)
+        lanes = [[rng.randint(lo, hi) for _ in range(w * h)] for _ in range(chans)]
+        inputs += [sum((lanes[c][i] & mask) << (c * bits) for c in range(chans)) for i in range(w * h)]
+        pooled = [maxpool_model(lane, w, h) for lane in lanes]
+        expected += list(zip(*pooled))
 
-    raw = [x & ((1 << bits) - 1) for x in inputs]
-    outs = await run_stream(dut, raw, len(expected), p_valid, p_ready)
+    outs = await run_stream(dut, inputs, len(expected), p_valid, p_ready)
     for i, (got, exp) in enumerate(zip(outs, expected)):
         assert got.is_resolvable, f"output {i} is {got}"
-        got = to_signed(int(got), bits)
-        assert got == exp, f"output {i}: got {got}, expected {exp}"
+        word = int(got)
+        lanes = [(word >> (c * bits)) & mask for c in range(chans)]
+        if signed:
+            lanes = [to_signed(v, bits) for v in lanes]
+        assert tuple(lanes) == exp, f"output {i}: got {lanes}, expected {list(exp)}"
 
 
 @cocotb.test()
@@ -75,14 +87,20 @@ async def test_relu_range(dut):
 
 
 @pytest.mark.parametrize(
-    "linewidth_px_p,height_px_p,width_p",
-    [(24, 24, 16), (8, 6, 8), (7, 5, 16), (2, 2, 16)],
+    "linewidth_px_p,height_px_p,width_p,channels_p,signed_p",
+    [
+        (24, 24, 16, 1, 1), (8, 6, 8, 1, 1), (7, 5, 16, 1, 1), (2, 2, 16, 1, 1),
+        (28, 28, 8, 2, 0),  # pool1 in cnn_core
+        (14, 14, 8, 3, 0),  # pool2 in cnn_core
+        (6, 4, 8, 3, 1), (5, 7, 8, 1, 0),
+    ],
 )
-def test_maxpool(linewidth_px_p, height_px_p, width_p):
+def test_maxpool(linewidth_px_p, height_px_p, width_p, channels_p, signed_p):
     run_cocotb(
         "maxpool",
         ["maxpool.sv", "elastic.sv"],
         "test_maxpool",
-        {"linewidth_px_p": linewidth_px_p, "height_px_p": height_px_p, "width_p": width_p},
-        tag=f"_w{linewidth_px_p}_h{height_px_p}_b{width_p}",
+        {"linewidth_px_p": linewidth_px_p, "height_px_p": height_px_p, "width_p": width_p,
+         "channels_p": channels_p, "signed_p": signed_p},
+        tag=f"_w{linewidth_px_p}_h{height_px_p}_b{width_p}_c{channels_p}_s{signed_p}",
     )

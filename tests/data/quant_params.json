@@ -1,0 +1,11 @@
+{
+  "CONV1_M": 23954,
+  "CONV1_SHIFT": 24,
+  "CONV2_M": 24522,
+  "CONV2_SHIFT": 22,
+  "calibration_percentile": 99.95,
+  "s_a1": 32.77908806556775,
+  "s_a2": 19.96394153127541,
+  "float_accuracy": 0.9727,
+  "int_accuracy": 0.973
+}
