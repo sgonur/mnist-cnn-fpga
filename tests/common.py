@@ -6,6 +6,7 @@ Every test_<module>.py has:
 """
 
 import os
+import shutil
 import random
 import shutil
 from pathlib import Path
@@ -42,13 +43,12 @@ def run_cocotb(toplevel, sources, test_module, parameters=None, tag="",
     parameters = parameters or {}
     build_dir = SIM_BUILD / f"{toplevel}{tag}"
     build_dir.mkdir(parents=True, exist_ok=True)
-    for mem in WEIGHTS.glob("*.mem"):
-        shutil.copy(mem, build_dir / mem.name)
-    for name, text in (mem_overrides or {}).items():
-        (build_dir / name).write_text(text, newline="")  # keep the text's own line endings
 
-    env = {f"PARAM_{k}": str(v) for k, v in parameters.items()}
-    env.update(extra_env or {})
+    weights_src_dir = SRC / "weights"
+    if weights_src_dir.exists():
+        for mem_file in weights_src_dir.glob("*.mem"):
+            shutil.copy(mem_file, build_dir / mem_file.name)
+
 
     runner = get_runner(os.environ.get("SIM", "icarus"))
     runner.build(
@@ -196,19 +196,3 @@ async def run_stream(
     raise AssertionError(
         f"timeout: sent {idx}/{len(inputs)} inputs, got {len(outputs)}/{n_outputs} outputs"
     )
-
-
-async def uart_send_byte(sig, byte, bit_cycles, clk, stop_bit=1):
-    """Bit-bang one 8N1 UART frame onto `sig`, LSB first.
-
-    `bit_cycles` is the bit time in clock cycles. For the Forencich uart_rx
-    used in this repo that is 8 * prescale. The frame starts on the next
-    rising edge of `clk`; each bit is held with one Timer (much faster than
-    waiting on every clock edge). `stop_bit=0` sends a framing error.
-    """
-    await RisingEdge(clk)
-    bits = [0] + [(byte >> i) & 1 for i in range(8)] + [stop_bit]
-    for b in bits:
-        sig.value = b
-        await Timer(bit_cycles * CLK_PERIOD_NS, unit="ns")
-    sig.value = 1

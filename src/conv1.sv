@@ -6,7 +6,7 @@ module conv1
     // Number of lines in each frame (also padded).
     ,parameter  height_px_p = linewidth_px_p
     ,parameter width_p = 8)
-   ( input [0:0] clk_i
+   (input [0:0] clk_i
     ,input [0:0] reset_i
     ,input [0:0] valid_i
     ,output [0:0] ready_o
@@ -25,17 +25,11 @@ module conv1
 // Description: This module implements the first convlutional layer of the CNN. It takes in a stream of zero-padded image pixels (linewidth_px_p x height_px_p, raster order) with each entering data_i at valid_i and ready_o. The module consists of several RAM delay buffers which all connect to a 5x5 sliding window; every accepted pixel shifts the window and the delay buffers. Row/column counters track where the pixel sits in the frame. Only once the window holds a full 5x5 patch of the current frame (row >= 4 and col >= 4) does a counter start counting from 0 to 24, so a 32x32 padded frame gives exactly 28x28 outputs and windows that wrap across lines or frames are never used. For each number in the counter, a specific entry of the sliding window and BRAM memory, which is holding the weight data is inputted into a MAC8_21 module (signed x signed). window_w[0] is the newest pixel (bottom right of the patch), so tap k of the PyTorch-ordered kernel is multiplied with window_w[24 - k]. When the count finishes, the MAC output is added with the bias (conv1_bias_acc.mem) and inputted into a ReLU module, and the result is stored in an output DFF together with valid_o. valid_o stays high until ready_i, and no new pixel is accepted while a result is waiting. The module will output two data_o signals for both of the filters in this convolution layer.
 //*---------------------------------------------------------
 
-localparam kernel_lp = 5;
-localparam taps_lp = kernel_lp * kernel_lp;
-localparam tap_bits_lp = $clog2(taps_lp);
-localparam acc_width_lp = 21;
-localparam col_bits_lp = $clog2(linewidth_px_p);
-localparam row_bits_lp = $clog2(height_px_p);
+//TODO: Figure out padding?
 
-typedef enum logic [1:0] {
-    IDLE  = 2'd0,
-    COUNTING  = 2'd1,
-    DONE = 2'd2  // MAC holds the full sum; load the output DFF
+typedef enum logic [0:0] {
+    IDLE  = 1'b0,
+    COUNTING  = 1'b1
 } state_t;
 
 state_t state_d, state_q;
@@ -237,7 +231,7 @@ ram_2r1w_sync #(
 .rd_valid1_i(1'b1),
 .rd_valid2_i(1'b1),
 .rd_addr1_i(counter_d),
-.rd_addr2_i(counter_d + 6'd25),
+.rd_addr2_i(counter_d + 5'd25),
 .rd_data1_o(filterweight1_o),
 .rd_data2_o(filterweight2_o)
 );
@@ -255,16 +249,21 @@ wire signed [acc_width_lp - 1 : 0] bias2_w = bias_mem[1][acc_width_lp - 1 : 0];
 // Take a new pixel only when idle and the output DFF is free (or being read)
 assign ready_o = (state_q == IDLE) & (~valid_o | ready_i);
 
-// Kernel tap k pairs with window_w[24 - k] (window_w[0] is the newest pixel)
-wire [tap_bits_lp - 1 : 0] tap_w = tap_bits_lp'(taps_lp - 1) - tap_bits_lp'(counter_q);
+assign ready_o = (state_q == IDLE);
+//assign valid_o = (counter_q == 24);
+always_ff @(posedge clk_i) begin
+  if(reset_i) begin
+    valid_o <= 0;
+  end else begin
+    valid_o <= (counter_q == 24);
+  end
+end
 
-logic signed [acc_width_lp - 1 : 0] mac1_o, mac2_o;
-logic signed [acc_width_lp - 1 : 0] pipelineDFF1_o, pipelineDFF2_o;
 
-MAC8_21 #(
-.acc_width_p(acc_width_lp),
-.signed_data_p(1)
-) MAC1 (
+logic signed [20 : 0] mac1_o, mac2_o;
+logic signed [20 : 0] pipelineDFF1_o, pipelineDFF2_o;
+
+MAC8_21 MAC1 (
 .clk_i(clk_i),
 .reset_i(reset_i | start_w),
 .data_i(window_w[tap_w]),
@@ -272,10 +271,7 @@ MAC8_21 #(
 .mac_o(mac1_o)
 );
 
-MAC8_21 #(
-.acc_width_p(acc_width_lp),
-.signed_data_p(1)
-) MAC2 (
+MAC8_21 MAC2 (
 .clk_i(clk_i),
 .reset_i(reset_i | start_w),
 .data_i(window_w[tap_w]),
@@ -314,7 +310,22 @@ always_ff @(posedge clk_i) begin
   end
 end
 
-assign data1_o = pipelineDFF1_o;
-assign data2_o = pipelineDFF2_o;
+//for testing purposes, dont use ReLU untl mac and conv1 works (and dont add bias)
+// assign data1_o = pipelineDFF1_o; + 21'h0060;
+// assign data2_o = pipelineDFF2_o + 21'h007F;
+
+ReLU 
+#(.width_p(21))
+ReLU1 (
+.data_i(pipelineDFF1_o + 21'h60), //adding the bias
+.data_o(data1_o)
+);
+
+ReLU 
+#(.width_p(21))
+ReLU2 (
+.data_i(pipelineDFF2_o + 21'h7F), //adding the bias
+.data_o(data2_o)
+);
 
 endmodule
